@@ -1,0 +1,41 @@
+name: PR Build Check
+
+on:
+  pull_request:
+    branches: [master]
+    paths:
+      - PKGBUILD
+      - scripts/**
+      - .github/workflows/**
+
+concurrency:
+  group: pr-check-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build-check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: Run syntax checks
+        run: |
+          bash -n PKGBUILD scripts/arch-build.sh
+          python3 -m py_compile scripts/check-upstream.py
+
+      - name: Build package and verify .SRCINFO in Arch Linux container
+        run: |
+          docker run --rm -v "$PWD":/work:ro archlinux:base-devel \
+            bash /work/scripts/arch-build.sh > "$RUNNER_TEMP/SRCINFO"
+          test -s "$RUNNER_TEMP/SRCINFO"
