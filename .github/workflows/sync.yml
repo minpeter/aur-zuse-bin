@@ -2,8 +2,8 @@ name: Check Upstream & Sync to AUR
 
 on:
   schedule:
-    # Run every 6 hours
-    - cron: '0 */6 * * *'
+    # Run every 6 hours (offset from :00 to avoid GitHub Actions top-of-hour congestion)
+    - cron: '37 */6 * * *'
   workflow_dispatch:
     inputs:
       force:
@@ -32,10 +32,10 @@ jobs:
           fi
 
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: '3.12'
 
@@ -80,7 +80,7 @@ jobs:
 
       - name: Deploy to AUR
         if: steps.aur.outputs.deploy == 'true'
-        uses: KSXGitHub/github-actions-deploy-aur@v3
+        uses: KSXGitHub/github-actions-deploy-aur@v4.2.0
         with:
           pkgname: zuse-bin
           pkgbuild: ./PKGBUILD
