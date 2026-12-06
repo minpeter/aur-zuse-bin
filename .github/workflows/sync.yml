@@ -20,10 +20,109 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  check-and-sync:
+  check:
     if: github.event_name != 'push' || github.actor != 'github-actions[bot]'
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+    outputs:
+      should_deploy: ${{ steps.decision.outputs.should_deploy }}
+    env:
+      AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+
+    steps:
+      - name: Require AUR deploy key
+        run: |
+          if [ -z "$AUR_SSH_PRIVATE_KEY" ]; then
+            echo "::error::AUR_SSH_PRIVATE_KEY secret is not set; AUR cannot be updated."
+            exit 1
+          fi
+
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: Check upstream release
+        id: upstream
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          FORCE_FLAG=""
+          if [ "${{ github.event.inputs.force }}" = "true" ]; then
+            FORCE_FLAG="--force"
+          fi
+          python3 scripts/check-upstream.py --dry-run $FORCE_FLAG
+
+      # Compare against what the AUR actually serves rather than the last GitHub
+      # commit, so a failed or skipped AUR push is retried on the next run.
+      - name: Detect AUR drift
+        id: aur
+        if: steps.upstream.outputs.updated != 'true'
+        run: |
+          if git clone --depth 1 https://aur.archlinux.org/zuse-bin.git "$RUNNER_TEMP/aur" 2>/dev/null; then
+            if cmp -s PKGBUILD "$RUNNER_TEMP/aur/PKGBUILD"; then
+              echo "AUR PKGBUILD matches."
+              echo "deploy=false" >> "$GITHUB_OUTPUT"
+            else
+              diff -u "$RUNNER_TEMP/aur/PKGBUILD" PKGBUILD || true
+              echo "deploy=true" >> "$GITHUB_OUTPUT"
+            fi
+          else
+            echo "AUR package does not exist yet; deploying."
+            echo "deploy=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Compute deploy decision
+        id: decision
+        run: |
+          if [ "${{ steps.upstream.outputs.updated }}" = "true" ] || [ "${{ steps.aur.outputs.deploy }}" = "true" ]; then
+            echo "should_deploy=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "should_deploy=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Report scheduled sync failure
+        if: failure() && github.event_name == 'schedule'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          ISSUE_TITLE="Automated AUR sync is failing"
+          ISSUE_NUM=$(gh issue list --state open --limit 100 --json number,title --jq '.[] | select(.title == "Automated AUR sync is failing") | .number' | head -n 1)
+          TIMESTAMP=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+          if [ -n "$ISSUE_NUM" ]; then
+            gh issue comment "$ISSUE_NUM" \
+              --body "Scheduled AUR sync failed again at ${TIMESTAMP}: ${RUN_URL}"
+          else
+            BODY=$(printf 'The scheduled AUR sync workflow failed at %s.\n\n- Failing run: %s\n\nPlease check the run logs for upstream release or package layout changes.' "$TIMESTAMP" "$RUN_URL")
+            gh issue create --title "$ISSUE_TITLE" --body "$BODY"
+          fi
+
+      - name: Close sync failure issue on recovery
+        if: success() && steps.decision.outputs.should_deploy != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          ISSUE_NUM=$(gh issue list --state open --limit 100 --json number,title --jq '.[] | select(.title == "Automated AUR sync is failing") | .number' | head -n 1)
+          if [ -n "$ISSUE_NUM" ]; then
+            gh issue close "$ISSUE_NUM" \
+              --comment "Automated AUR sync recovered in ${RUN_URL}."
+          fi
+
+  deploy:
+    needs: check
+    if: needs.check.outputs.should_deploy == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: write
       issues: write
